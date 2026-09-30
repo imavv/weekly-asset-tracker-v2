@@ -9,7 +9,8 @@
 # Do NOT add tracker/, holdings.json, api/, requirements.txt or vercel.json —
 # the function needs them.
 
-# Real banking screenshots. Never deploy these.
+# Real banking screenshots. Deleted from the repo, but kept listed here so a
+# stray local screenshots/ folder can never be deployed by accident.
 screenshots/
 
 # Tests and local tooling

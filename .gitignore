@@ -6,3 +6,12 @@ logs/
 .venv/
 .vercel/
 .pytest_cache/
+
+# Real banking screenshots — never commit these. They contain account numbers,
+# balances and the account holder name. Keep them outside the repo entirely.
+screenshots/
+*.jpg
+*.jpeg
+*.png
+*.PNG
+*.JPG

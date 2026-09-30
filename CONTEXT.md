@@ -237,12 +237,30 @@ prompt by default. Do not tick "always allow" for it.
 
 ## Open issues
 
-- **`SECRET_TOKEN` is still `REPLACE_WITH_YOUR_SECRET`** in the Apps Script, and
-  a real `/exec` URL was committed to this public repo in an earlier version of
-  `portfolio_tracker.py`. Rotate both the token and the deployment URL.
-- **This repo is public** and contains `holdings.json` (exact share counts) plus
-  10 real banking screenshots under `screenshots/`. Make it private, or at
-  minimum purge the screenshots.
+- **`SECRET_TOKEN` is still `REPLACE_WITH_YOUR_SECRET`** in the Apps Script.
+  Set a real one. See the `/exec` URL note below — rotate both together.
+- **This repo is public.** The 10 real banking screenshots that used to sit in
+  `screenshots/` have been deleted from the working tree, but **they remain in
+  the git history** and are still readable by anyone who clones the repo or
+  browses an old commit. Purging them needs `git filter-repo` plus a
+  force-push, and afterwards GitHub Support has to be asked to drop the
+  orphaned blobs. Until that is done the deletion is cosmetic.
+
+  They contained the account holder's full name and photo, five account
+  numbers, a deposit number, a trading ID and every balance. Treat all of that
+  as public.
+
+- **`holdings.json` is still in the repo** and still lists exact ETF share
+  counts. It cannot simply be deleted: the Vercel function reads it at runtime.
+  The fix is to move its contents into a `HOLDINGS_JSON` environment variable
+  and keep only a fake `holdings.example.json` in the repo — do that migration
+  *before* purging the file from history, or the deployment breaks.
+
+- **A live Apps Script `/exec` URL is hardcoded** at `portfolio_tracker.py:46`
+  and appears twice in the history. The real `SECRET_TOKEN` was never
+  committed, so the URL alone cannot write to the sheet — but it names a live
+  endpoint. Rotating the deployment (new deployment → new `/exec` URL) makes
+  the leak worthless and is worth doing regardless of the history purge.
 - **Summary images are gone** with `render.py`. `get_summary` returns markdown
   tables instead of the formatted PNGs.
 - **No run log.** The Telegram pipeline wrote `logs/`; Vercel's filesystem is
