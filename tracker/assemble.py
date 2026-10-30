@@ -22,7 +22,6 @@ from __future__ import annotations
 import logging
 
 from .config import (
-    ETF_TICKERS,
     FX_FORMULA,
     NUM_COLS,
     SHARES_PER_LOT,
@@ -30,7 +29,7 @@ from .config import (
     build_roster,
     category_for,
 )
-from .holdings import load_fx_holdings, load_holdings
+from .holdings import Holdings
 from .models import Snapshot
 
 log = logging.getLogger(__name__)
@@ -38,12 +37,12 @@ log = logging.getLogger(__name__)
 Row = list
 
 
-def _blank_row(date: str, account: str, fx_currencies=()) -> Row:
+def _blank_row(date: str, account: str, etf_tickers=(), fx_currencies=()) -> Row:
     """An A–K row with identity columns filled and the rest empty."""
     row: Row = [""] * NUM_COLS
-    row[0] = date                                  # A
-    row[1] = category_for(account, fx_currencies)  # B
-    row[2] = account                               # C
+    row[0] = date                                               # A
+    row[1] = category_for(account, etf_tickers, fx_currencies)  # B
+    row[2] = account                                            # C
     return row
 
 
@@ -52,7 +51,7 @@ def _change_formulas(row: Row, r: int, avg: float) -> None:
 
     When avg is 0 or unknown the formulas would render #DIV/0! and #VALUE!, so
     leave them blank instead. (Fixes the cosmetic divide-by-zero noted in
-    CONTEXT.md for ETFs whose holdings.json avg is null.)
+    CONTEXT.md for ETFs whose Holdings-tab avg is blank.)
     """
     if avg and avg > 0:
         row[8] = f"=(G{r}-H{r})/H{r}"   # I
@@ -62,24 +61,28 @@ def _change_formulas(row: Row, r: int, avg: float) -> None:
         row[9] = ""
 
 
-def assemble_rows(snap: Snapshot, start_row: int, fx_rate: float | None) -> list[Row]:
+def assemble_rows(
+    snap: Snapshot, start_row: int, fx_rate: float | None, holdings: Holdings
+) -> list[Row]:
     """Build the whole block, in roster order, ready to POST.
 
     `start_row` is the sheet row the block begins at, needed because every
     formula references absolute row numbers. `fx_rate` is the locked USD/IDR
-    value; when None we fall back to the live GOOGLEFINANCE formula.
+    value; when None we fall back to the live GOOGLEFINANCE formula. `holdings`
+    is the Holdings tab, which owns the ETF roster + share counts and the FX
+    cost basis.
 
-    The block's height is not fixed: everything up to the ETFs is constant, and
-    the FX tail is whatever `snap.fx` holds this week.
+    The block's height is not fixed: the fixed head is constant, the ETF tail is
+    whatever the Holdings tab lists, and the FX tail is whatever `snap.fx` holds
+    this week.
     """
     banks = {b.account: b.value_idr for b in snap.banks}
     stocks = {s.ticker: s for s in snap.stocks}
     etfs = {e.ticker: e for e in snap.etfs}
     fx = {f.currency: f for f in snap.fx}
-    holdings = load_holdings()
-    fx_holdings = load_fx_holdings()
 
-    roster = build_roster(fx)
+    etf_tickers = holdings.etf_tickers
+    roster = build_roster(etf_tickers, tuple(fx), holdings.fx_currencies)
     fx_currencies = tuple(c for c in roster if c in fx)
 
     anchor = start_row  # column K of the first row holds this block's FX rate
@@ -87,7 +90,7 @@ def assemble_rows(snap: Snapshot, start_row: int, fx_rate: float | None) -> list
 
     for offset, account in enumerate(roster):
         r = start_row + offset
-        row = _blank_row(snap.date, account, fx_currencies)
+        row = _blank_row(snap.date, account, etf_tickers, fx_currencies)
 
         if account in STOCK_TICKERS:
             s = stocks.get(account)
@@ -98,31 +101,31 @@ def assemble_rows(snap: Snapshot, start_row: int, fx_rate: float | None) -> list
                 row[7] = s.avg_idr                        # H
                 _change_formulas(row, r, s.avg_idr)
 
-        elif account in ETF_TICKERS:
+        elif account in etf_tickers:
             e = etfs.get(account)
-            h = holdings.get(account, {})
+            h = holdings.etfs.get(account, {})
             qty = h.get("qty")
             avg = h.get("avg")
             if e is not None:
                 row[3] = f"=F{r}*G{r}*$K${anchor}"        # D — USD to IDR
-                row[5] = qty if qty is not None else 0    # F — from holdings.json
+                row[5] = qty if qty is not None else 0    # F — from Holdings tab
                 row[6] = e.price_usd                      # G
-                row[7] = avg if avg is not None else 0    # H — from holdings.json
+                row[7] = avg if avg is not None else 0    # H — from Holdings tab
                 _change_formulas(row, r, avg or 0)
 
         elif account in fx_currencies:
             f = fx[account]
-            # The amount is the screenshot's, not the file's — that is the
-            # whole point of the FX rework. The file still owns the cost basis,
-            # because no screenshot shows what you paid; a currency it has
-            # never seen simply has none, and I/J stay blank.
-            avg = (fx_holdings.get(account) or {}).get("avg")
+            # The amount is the screenshot's, not the tab's — that is the whole
+            # point of the FX rework. The tab still owns the cost basis, because
+            # no screenshot shows what you paid; a currency it has never seen
+            # simply has none, and I/J stay blank.
+            avg = (holdings.fx.get(account) or {}).get("avg")
             # Column G is IDR per unit, so no $K$ conversion is needed —
             # unlike ETFs, whose prices are quoted in USD.
             row[3] = f"=F{r}*G{r}"                        # D
             row[5] = f.amount                             # F — from screenshot
             row[6] = f.rate_idr                           # G — IDR per unit
-            row[7] = avg if avg is not None else 0        # H — from holdings.json
+            row[7] = avg if avg is not None else 0        # H — from Holdings tab
             _change_formulas(row, r, avg or 0)
 
         elif account == "Ajaib":
@@ -143,7 +146,7 @@ def assemble_rows(snap: Snapshot, start_row: int, fx_rate: float | None) -> list
     return rows
 
 
-def fx_provenance(snap: Snapshot, expected=None) -> dict[str, str]:
+def fx_provenance(snap: Snapshot, holdings: Holdings, expected=None) -> dict[str, str]:
     """Per-currency note on where this week's amount came from.
 
     The FX amount is the one number that now overrides a stored value, so the
@@ -157,16 +160,16 @@ def fx_provenance(snap: Snapshot, expected=None) -> dict[str, str]:
     be reported as dropped, which is a different and much more alarming thing
     than "GOOGLEFINANCE did not answer" — and the write is blocked either way.
     """
-    stored = load_fx_holdings()
+    stored = holdings.fx
     expected = set(expected) if expected is not None else {f.currency for f in snap.fx}
     notes: dict[str, str] = {}
 
     for position in snap.fx:
         previous = (stored.get(position.currency) or {}).get("qty")
         if not position.from_screenshot:
-            notes[position.currency] = "holdings.json (no screenshot)"
+            notes[position.currency] = "Holdings tab (no screenshot)"
         elif previous is None:
-            notes[position.currency] = "NEW — not in holdings.json"
+            notes[position.currency] = "NEW — not in Holdings tab"
         elif abs(previous - position.amount) > 0.005:
             notes[position.currency] = f"screenshot (was {previous:,.2f})"
         else:
@@ -177,15 +180,23 @@ def fx_provenance(snap: Snapshot, expected=None) -> dict[str, str]:
             continue
         amount = (stored.get(currency) or {}).get("qty")
         shown = f"{amount:,.2f}" if isinstance(amount, (int, float)) else "?"
-        notes[currency] = f"DROPPED — holdings.json had {shown}"
+        notes[currency] = f"DROPPED — Holdings tab had {shown}"
     return notes
 
 
 def format_preview(
-    rows: list[Row], start_row: int, snap: Snapshot | None = None, expected=None
+    rows: list[Row],
+    start_row: int,
+    snap: Snapshot | None = None,
+    holdings: Holdings | None = None,
+    expected=None,
 ) -> str:
     """A compact, human-scannable rendering of the block for chat."""
-    notes = fx_provenance(snap, expected) if snap is not None else {}
+    notes = (
+        fx_provenance(snap, holdings, expected)
+        if snap is not None and holdings is not None
+        else {}
+    )
 
     lines = [
         f"{len(rows)} rows, sheet rows {start_row}–{start_row + len(rows) - 1}",

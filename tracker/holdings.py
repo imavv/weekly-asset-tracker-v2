@@ -1,75 +1,71 @@
-"""Static ETF share counts and cost basis, bundled with the deployment.
+"""ETF share counts and FX cost basis, read from the sheet's Holdings tab.
 
-Ported from `portfolio_tracker.apply_holdings`. For ETFs this file is still
-authoritative, and it is the reason the model is told to leave ETF quantity
-alone: an ETF screenshot shows a price but never a share count, so guessing one
-is exactly the kind of deterministic fact that belongs in code, not a prompt.
+This used to be a static JSON file bundled with the deployment. It is now a tab
+in the user's Google Sheet, fetched per request through the Apps Script, so the
+roster can be edited from chat without a redeploy. This module owns only the
+*shape*: turning the raw rows the endpoint returns into an ordered, typed view.
+The fetch itself lives in `gas.py`.
 
-For FX it is now a **fallback**. The multi-currency screen shows the balance
-directly, so the screenshot wins; the `fx` section here supplies the cost basis
-(which no screenshot shows) and stands in for the amounts on a week where no
-multi-currency screenshot was taken at all.
+For ETFs the tab is authoritative for both the roster (which tickers exist) and
+the share count — the model is still told to leave ETF quantity alone, because
+an ETF screenshot shows a price but never a share count.
 
-Editing holdings.json and pushing triggers a Vercel redeploy — that is the
-update path after a buy or sell, and the way to keep the FX fallback honest.
+For FX the tab is a **fallback**. The multi-currency screen shows the balance
+directly, so the screenshot wins; the tab supplies the cost basis (which no
+screenshot shows) and the fallback amount for a week with no screenshot, and it
+fixes the order known currencies appear in.
 """
 
 from __future__ import annotations
 
-import json
-import logging
-
-from .config import HOLDINGS_PATH
-
-log = logging.getLogger(__name__)
+from dataclasses import dataclass
 
 
-def load_sections() -> dict[str, dict[str, dict]]:
-    """Return the file's sections as {"etfs": {...}, "fx": {...}}.
+@dataclass(frozen=True)
+class Holdings:
+    """The Holdings tab, split into its two sections, each in sheet-row order.
 
-    Key order is preserved, which matters for FX: the `fx` section's order is
-    the fallback row order on a week with no multi-currency screenshot.
-
-    Returns empty sections if the file is missing so the server still starts;
-    callers then surface a validation error rather than writing zeroed
-    quantities.
+    Each record is {"qty": float | None, "avg": float | None}; a blank cell
+    comes back as None so "zero" is distinguishable from "not set" — avg is
+    routinely unset.
     """
-    if not HOLDINGS_PATH.exists():
-        log.warning("No holdings file at %s", HOLDINGS_PATH)
-        return {"etfs": {}, "fx": {}}
 
-    raw = json.loads(HOLDINGS_PATH.read_text(encoding="utf-8"))
+    etfs: dict[str, dict]  # ticker    -> {"qty", "avg"}, in tab order
+    fx: dict[str, dict]    # currency  -> {"qty", "avg"}, in tab order
 
-    sections: dict[str, dict[str, dict]] = {"etfs": {}, "fx": {}}
-    for section, entries in raw.items():
-        if section.startswith("_") or not isinstance(entries, dict):
-            continue  # skips "_comment"
-        sections[section] = {
-            symbol: holding
-            for symbol, holding in entries.items()
-            if isinstance(holding, dict)
-        }
-    return sections
+    @property
+    def etf_tickers(self) -> tuple[str, ...]:
+        """The ETF roster, in the order the tab lists it."""
+        return tuple(self.etfs)
+
+    @property
+    def fx_currencies(self) -> tuple[str, ...]:
+        """The known FX currencies, in the order the tab lists them."""
+        return tuple(self.fx)
 
 
-def load_holdings() -> dict[str, dict]:
-    """Every entry flattened into one {symbol: {"qty", "avg"}} lookup.
+def parse_holdings(raw) -> Holdings:
+    """Turn the endpoint's `[{kind, symbol, qty, avg}]` into a Holdings view.
 
-    ETF tickers and currency codes never collide, so a flat namespace is safe.
+    Reads by field name, not column position, so the order of keys in the JSON
+    does not matter. Row order IS preserved, because it is meaningful: it is the
+    order ETFs appear in each block and the order known currencies are listed
+    in. Rows with an unrecognised kind or a blank symbol are skipped.
+
+    An empty result is returned rather than raised for an empty/absent tab; the
+    caller turns "no ETFs" into a loud validation error instead of writing a
+    block with no ETF rows.
     """
-    flat: dict[str, dict] = {}
-    for entries in load_sections().values():
-        flat.update(entries)
-    return flat
-
-
-def load_fx_holdings() -> dict[str, dict]:
-    """Just the `fx` section, in file order — the FX fallback.
-
-    Used for two things: the amounts to fall back to when a week has no
-    multi-currency screenshot, and the cost basis (column H) for a currency
-    whose amount DID come off a screenshot, since no screenshot shows what you
-    paid. A currency the file has never seen simply has no cost basis, and its
-    change columns are left blank rather than divided by zero.
-    """
-    return load_sections().get("fx", {})
+    etfs: dict[str, dict] = {}
+    fx: dict[str, dict] = {}
+    for entry in raw or []:
+        kind = str(entry.get("kind", "")).strip().upper()
+        symbol = str(entry.get("symbol", "")).strip().upper()
+        if not symbol:
+            continue
+        record = {"qty": entry.get("qty"), "avg": entry.get("avg")}
+        if kind == "ETF":
+            etfs[symbol] = record
+        elif kind == "FX":
+            fx[symbol] = record
+    return Holdings(etfs=etfs, fx=fx)

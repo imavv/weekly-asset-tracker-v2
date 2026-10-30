@@ -22,35 +22,41 @@ from __future__ import annotations
 
 from .config import (
     BANK_ACCOUNTS,
-    ETF_TICKERS,
     FX_TOTAL_TOLERANCE,
     PRICE_DEVIATION_THRESHOLD,
     STOCK_TICKERS,
 )
-from .holdings import load_fx_holdings, load_holdings
+from .holdings import Holdings
 from .models import Snapshot
 
 
-def check_snapshot(snap: Snapshot, fx_expected=None) -> dict[str, list[str]]:
+def check_snapshot(
+    snap: Snapshot, holdings: Holdings, fx_expected=None, etf_expected=None
+) -> dict[str, list[str]]:
     """Return {"errors": [...], "warnings": [...]} for a semantic snapshot.
 
-    `fx_expected` is the FX roster the server intended to write. It differs
-    from the snapshot's own when a rate could not be resolved, and passing it
-    keeps such a currency from being reported as dropped when it is only
-    unpriced — a separate error already covers that case.
+    `holdings` is the Holdings tab, the source of the ETF roster and the FX cost
+    basis. `fx_expected` is the FX roster the server intended to write; it
+    differs from the snapshot's own when a rate could not be resolved, and
+    passing it keeps such a currency from being reported as dropped when it is
+    only unpriced — a separate error already covers that case. `etf_expected`
+    is the ETF roster the server set out to write; it defaults to the tab's own.
     """
     errors: list[str] = []
     warnings: list[str] = []
+
+    etf_expected = tuple(etf_expected) if etf_expected is not None else holdings.etf_tickers
 
     # ── Completeness: every FIXED roster member reported exactly once ────
     # FX is deliberately absent from this loop. Its roster is the screenshot's,
     # so "missing" is not a defect there — it is the user telling us a currency
     # is gone. The fixed rosters still have to arrive whole, because nothing
-    # else reveals that a screenshot was skipped.
+    # else reveals that a screenshot was skipped. ETFs are checked against the
+    # tab's roster, which is why they belong here and FX does not.
     for label, expected, got in (
         ("bank account", set(BANK_ACCOUNTS), [b.account for b in snap.banks]),
         ("stock", set(STOCK_TICKERS), [s.ticker for s in snap.stocks]),
-        ("ETF", set(ETF_TICKERS), [e.ticker for e in snap.etfs]),
+        ("ETF", set(etf_expected), [e.ticker for e in snap.etfs]),
     ):
         missing = expected - set(got)
         if missing:
@@ -70,21 +76,17 @@ def check_snapshot(snap: Snapshot, fx_expected=None) -> dict[str, list[str]]:
             "Report each currency once, with its total balance."
         )
 
-    # ── Holdings file must cover every ETF, or quantities silently zero ──
-    # FX is not checked here any more: a currency absent from the file is a
-    # new one, which is now expected rather than an error.
-    holdings = load_holdings()
-    if not holdings:
+    # ── Holdings tab must hold at least one ETF ──────────────────────────
+    # The tab IS the ETF roster now, so there is no "unlisted ticker" case: a
+    # ticker that is not in the tab is simply not in the roster. What would be a
+    # disaster is an empty tab — the sheet unreachable, or genuinely blank —
+    # because that would write a block with no ETF rows at all.
+    if not holdings.etfs:
         errors.append(
-            "holdings.json is missing or empty — ETF quantities would all be 0."
+            "The Holdings tab returned no ETF rows — the sheet is empty or "
+            "unreachable, so ETF quantities would all be 0. Add ETF rows (or "
+            "check the Holdings tab exists) before writing."
         )
-    else:
-        unlisted = [t for t in ETF_TICKERS if t not in holdings]
-        if unlisted:
-            errors.append(
-                f"holdings.json has no entry for: {', '.join(unlisted)} — "
-                "their quantities would be 0."
-            )
 
     # ── Advisory: zero-filled balances ───────────────────────────────────
     zeroed = [b.account for b in snap.banks if b.value_idr == 0]
@@ -109,7 +111,7 @@ def check_snapshot(snap: Snapshot, fx_expected=None) -> dict[str, list[str]]:
         if e.price_usd == 0:
             warnings.append(f"{e.ticker}: price is 0 — value will be 0.")
             continue
-        avg = (holdings.get(e.ticker) or {}).get("avg")
+        avg = (holdings.etfs.get(e.ticker) or {}).get("avg")
         if avg:
             deviation = abs(e.price_usd - avg) / avg
             if deviation > PRICE_DEVIATION_THRESHOLD:
@@ -131,11 +133,11 @@ def check_snapshot(snap: Snapshot, fx_expected=None) -> dict[str, list[str]]:
                 "be IDR per one unit of the currency, not the other way round."
             )
 
-    warnings.extend(_fx_roster_warnings(snap, fx_expected))
+    warnings.extend(_fx_roster_warnings(snap, holdings, fx_expected))
     return {"errors": errors, "warnings": warnings}
 
 
-def _fx_roster_warnings(snap: Snapshot, expected=None) -> list[str]:
+def _fx_roster_warnings(snap: Snapshot, holdings: Holdings, expected=None) -> list[str]:
     """Advisory notes on how this week's FX roster differs from the last one.
 
     None of these block the write — the screenshot is the source of truth, so a
@@ -143,7 +145,7 @@ def _fx_roster_warnings(snap: Snapshot, expected=None) -> list[str]:
     the only thing standing between a misread screen and the sheet, and a
     misread looks exactly like a legitimate change unless it is spelled out.
     """
-    stored = load_fx_holdings()
+    stored = holdings.fx
     expected = set(expected) if expected is not None else {f.currency for f in snap.fx}
     notes: list[str] = []
 
@@ -153,7 +155,7 @@ def _fx_roster_warnings(snap: Snapshot, expected=None) -> list[str]:
     if all(not f.from_screenshot for f in snap.fx):
         notes.append(
             "No multi-currency screenshot was supplied, so every FX amount fell "
-            "back to holdings.json. These are last-known balances, not this "
+            "back to the Holdings tab. These are last-known balances, not this "
             "week's — confirm they are still right, or supply the screenshot."
         )
         return notes
@@ -164,17 +166,17 @@ def _fx_roster_warnings(snap: Snapshot, expected=None) -> list[str]:
             notes.append(f"{f.currency}: amount is 0 — the row will value at 0.")
         if previous is None:
             notes.append(
-                f"{f.currency}: new currency, no entry in holdings.json. Its "
+                f"{f.currency}: new currency, no entry in the Holdings tab. Its "
                 "row is written from the screenshot, but it has no cost basis, "
-                "so the change columns stay blank. Add it to holdings.json to "
+                "so the change columns stay blank. Add it to the Holdings tab to "
                 "track one."
             )
         elif abs(previous - f.amount) > 0.005:
             delta = f.amount - previous
             notes.append(
-                f"{f.currency}: screenshot says {f.amount:,.2f}, holdings.json "
+                f"{f.currency}: screenshot says {f.amount:,.2f}, the Holdings tab "
                 f"says {previous:,.2f} ({delta:+,.2f}). Writing the screenshot "
-                "figure — check it is not a misread, then update holdings.json."
+                "figure — check it is not a misread, then update the Holdings tab."
             )
 
     # The screen states its own IDR total. Adding up the currencies that were
@@ -205,8 +207,8 @@ def _fx_roster_warnings(snap: Snapshot, expected=None) -> list[str]:
             f"{c} ({(stored.get(c) or {}).get('qty', '?')})" for c in dropped
         )
         notes.append(
-            f"DROPPED from this week's block: {listed}. These are in "
-            "holdings.json but were not on the screenshot, so they get no row "
+            f"DROPPED from this week's block: {listed}. These are in the "
+            "Holdings tab but were not on the screenshot, so they get no row "
             "at all — their value disappears from this week's FX total. If that "
             "is wrong, the currency was probably just off-screen."
         )

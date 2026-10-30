@@ -56,10 +56,26 @@ async def _get(params: dict) -> dict:
     raise GasError(f"Apps Script unreachable after {ATTEMPTS} attempts: {last}")
 
 
-async def fetch_start_row() -> int:
-    """The first empty row in column A — where this week's block goes."""
+async def fetch_layout() -> tuple[int, list[dict]]:
+    """Start row AND the Holdings tab, in a single GET.
+
+    The default endpoint returns both, so the week's write position and the
+    ETF/FX roster arrive together — one round-trip instead of two. `holdings` is
+    the raw `[{kind, symbol, qty, avg}]` list; `holdings.parse_holdings` gives it
+    shape.
+    """
     body = await _get({})
-    return int(body["start_row"])
+    return int(body["start_row"]), body.get("holdings", [])
+
+
+async def fetch_holdings() -> list[dict]:
+    """Just the Holdings tab, for the read-only and edit-preview paths.
+
+    Uses action=holdings so it does not scan column A for a start row it does
+    not need.
+    """
+    body = await _get({"action": "holdings"})
+    return body.get("holdings", [])
 
 
 async def fetch_summary() -> dict:
@@ -132,3 +148,28 @@ async def write_rows(rows: list[list], start_row: int, force: bool = False) -> s
     if body.get("status") != 200:
         raise GasError(body.get("message") or str(body))
     return body.get("message", "OK")
+
+
+async def write_holdings(ops: list[dict]) -> tuple[str, list[dict]]:
+    """Apply set/delete ops to the Holdings tab. Returns (message, new holdings).
+
+    Each op is {"op": "set", "kind", "symbol", "qty", "avg"} or
+    {"op": "delete", "kind", "symbol"}. The Apps Script validates them (kind in
+    ETF/FX, ticker-shaped symbol, numeric qty/avg) and echoes the tab's new
+    contents so the caller can show what landed.
+    """
+    payload = {"token": gas_token(), "action": "holdings", "ops": ops}
+
+    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
+        resp = await client.post(gas_endpoint(), json=payload)
+
+    try:
+        body = resp.json()
+    except ValueError:
+        raise GasError(
+            f"Apps Script returned non-JSON (HTTP {resp.status_code}): {resp.text[:300]}"
+        )
+
+    if body.get("status") != 200:
+        raise GasError(body.get("message") or str(body))
+    return body.get("message", "OK"), body.get("holdings", [])

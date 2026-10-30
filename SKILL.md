@@ -29,9 +29,14 @@ to supply one, that is the signal you have misread the task.
 
 **The one exception is foreign-currency balances.** They are the only quantity
 you report, because they are the only one a screenshot actually shows. An ETF
-screenshot shows a price but never a share count, so ETF quantities stay in
-`holdings.json` where they always were. A multi-currency screen shows the
-balance in plain sight, so it is the better source of truth and you report it.
+screenshot shows a price but never a share count, so ETF quantities live in the
+**Holdings tab** of the sheet, not in this conversation. A multi-currency screen
+shows the balance in plain sight, so it is the better source of truth and you
+report it.
+
+ETF share counts and the ETF roster itself are editable — but through the
+Holdings-tab tools (`prepare_holding_edit` / `submit_holding_edit`), never in a
+snapshot call. See "Editing the Holdings tab" below.
 
 ---
 
@@ -84,7 +89,7 @@ That list *is* this week's FX roster:
 So report the whole screen, every time, not just what changed.
 
 Leave `fx` empty **only** when you have no Forex Pocket screenshot at all. The
-server then falls back to the last known amounts in `holdings.json` and says so
+server then falls back to the last known amounts in the Holdings tab and says so
 in the preview.
 
 You do not need the date, ETF prices, or FX rates. The server resolves all
@@ -120,6 +125,31 @@ user explicitly asks for a duplicate.
 
 ### Step 4 — Show the result
 Call `get_summary` and show the updated trend and breakdown tables.
+
+---
+
+## Editing the Holdings tab
+
+ETF share counts, the ETF roster (which tickers exist), and FX cost basis all
+live in the sheet's **Holdings tab**, fetched fresh on every run — so a change
+takes effect on the next snapshot with no redeploy. Use these only when the user
+asks to change what they hold; they are not part of the weekly snapshot flow.
+
+- **`get_holdings`** — show the tab as it stands: the ETF roster + share counts,
+  and the FX fallback amounts + cost basis.
+- **`prepare_holding_edit`** — preview a change (add/remove an ETF, correct a
+  share count, set a cost basis). It writes nothing; it shows the tab before and
+  after. **Show the user this preview.**
+- **`submit_holding_edit`** — apply the change, only after the user confirms the
+  preview.
+
+Each edit is `{kind, symbol, op, qty, avg}`: `kind` is `ETF` or `FX`, `op` is
+`set` or `delete`, `qty` is the share count (ETF) or fallback balance (FX). A
+`set` that omits `avg` keeps any existing cost basis rather than clearing it.
+
+A wrong share count silently corrupts every future snapshot — there is no second
+source to catch it — so always preview, and read the before/after back to the
+user before submitting.
 
 ---
 
@@ -163,7 +193,7 @@ exception — they come from the screen, not from this table.
 | BNI (RDN) | Cash Settlement End Balance |
 | Ajaib | Buying Power, in USD |
 | BBCA / ICBP / BBRI | Broker screenshot: lots + last price |
-| VOO, VT, VTI, SPYM, GDX, VEA, SMH, GLD, IGV, XLP, XLE | server-resolved — you supply nothing |
+| ETFs (VOO, VT, VTI, SPYM, GDX, VEA, SMH, GLD, IGV, XLP, XLE, …) | roster + share counts from the Holdings tab; prices server-resolved — you supply nothing |
 | BCA (IDR) | m-Info popup balance — the IDR savings, **not** the Forex Pocket |
 | Foreign currencies | **BCA Forex Pocket** — every currency card with a non-zero amount |
 
@@ -175,9 +205,11 @@ are.
 **Bibit (RDN)** is negligible — skip it. It is not the same as **Bibit**, and it
 is not **Stockbit (RDN)**, which *is* tracked.
 
-The block is **23 fixed rows plus one row per currency** — 29 in total when the
-usual five are held. The count changes when a currency appears or disappears,
-and that is expected; the server computes it.
+The block is a **fixed head** (13 rows: banks, stocks, Ajaib), plus **one row
+per ETF** in the Holdings tab, plus **one row per currency** on the screen. With
+the usual 11 ETFs and five currencies that is 29. The count changes when you
+add/remove an ETF or a currency appears or disappears, and that is expected; the
+server computes it.
 
 ---
 
@@ -187,12 +219,12 @@ and that is expected; the server computes it.
 - **Ambiguous balance** — if a screenshot shows several plausible figures, ask.
 - **US market closed** — expected when running in the WIB morning. The prior
   session's close is the correct value for an EOD snapshot.
-- **ETF quantity changed** — ETF share counts live in `holdings.json` in the
-  repo, not in this conversation. If the user says they bought or sold an ETF,
-  tell them to update that file and redeploy; you cannot override it from chat.
+- **ETF quantity changed** — ETF share counts live in the Holdings tab. If the
+  user says they bought or sold an ETF, edit it with `prepare_holding_edit` →
+  `submit_holding_edit` (do NOT put it in a snapshot call). No redeploy needed.
 - **FX amount changed** — just report what the screen says. The screenshot
-  overrides `holdings.json`, so no redeploy is needed to write the right
-  number. Do still tell the user to update the file afterwards: it is the
+  overrides the Holdings tab, so no edit is needed to write the right number.
+  Do still offer to update the tab afterwards (`submit_holding_edit`): it is the
   fallback for a week with no screenshot, and the home of the cost basis.
 - **A currency is missing from the screen** — do not carry it over from a
   previous week and do not invent a zero row. Report what you see; the preview
@@ -207,9 +239,10 @@ and that is expected; the server computes it.
   do not talk the user past it.
 - **Inverted FX rate** — the rate is IDR per one unit of the foreign currency.
   A value below 1 is almost certainly upside down; the preview warns about it.
-- **New account** — the roster is fixed in the server's schema for everything
-  except currencies. A new bank, stock or ETF needs a code change, so tell the
-  user rather than trying to squeeze it in. A new **currency** needs nothing:
+- **New account** — a new **bank or stock** is fixed in the server's schema and
+  needs a code change, so tell the user rather than trying to squeeze it in. A
+  new **ETF** needs a Holdings-tab edit (`prepare_holding_edit` →
+  `submit_holding_edit`), not a code change. A new **currency** needs nothing:
   report it and it gets a row.
 - **A new currency GOOGLEFINANCE cannot price** — the preview reports the rate
   as unresolved and blocks the write, exactly as it would for an ETF. Tell the

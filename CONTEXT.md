@@ -4,8 +4,9 @@ Turns banking/brokerage screenshots into a weekly EOD portfolio snapshot in a
 Google Sheet. Claude Desktop/mobile reads the screenshots; a remote **MCP
 server** on Vercel does all the arithmetic and writes to the sheet.
 
-**Status:** migrating from the Telegram bot (Railway, retired) to the MCP
-server. Repo: `github.com/imavv/weekly-asset-tracker`.
+**Status:** live on the MCP server. The old Telegram bot (Railway) has been
+removed, and ETF/FX holdings now live in a **Holdings tab** in the sheet rather
+than in a bundled `holdings.json`. Repo: `github.com/imavv/weekly-asset-tracker`.
 
 ---
 
@@ -42,6 +43,11 @@ server. Repo: `github.com/imavv/weekly-asset-tracker`.
      Google Sheet
 ```
 
+The diagram shows the snapshot flow. Three more tools manage the sheet's
+Holdings tab: `get_holdings` (read), `prepare_holding_edit` (preview) and
+`submit_holding_edit` — which also writes, so `submit_snapshot` is no longer the
+only writer. Both writers stay on manual approval.
+
 ### Why it is shaped this way
 
 **Semantic tool arguments.** Claude sends `{"account": "Mandiri", "value_idr": 25000000}`,
@@ -75,17 +81,26 @@ row. They used to be fixed (`L4:O10`), which silently dropped the TOTAL row the
 moment FX was added and pushed it down — a fixed range does not fail loudly
 when the table grows, it just returns less.
 
-**The roster is 23 fixed rows plus one per currency.** Cash/Deposit/MF Bonds
-(9), IDX stocks (3), Ajaib, US ETFs (11) — then the FX tail, which is whatever
+**The roster is a fixed head plus two variable tails.** Cash/Deposit/MF Bonds
+(9), IDX stocks (3) and Ajaib are fixed in code. Then the ETF tail, which is
+whatever the Holdings tab lists (11 today), then the FX tail, which is whatever
 this week's multi-currency screenshot showed. ETF value formulas convert USD
 via the `$K$` anchor; FX rows do not, because column G already holds IDR per
 unit.
 
-**ETF quantities come from the file; FX amounts come from the screenshot.**
+**ETF quantities come from the Holdings tab; FX amounts come from the screenshot.**
 The split looks inconsistent until you notice what each screenshot actually
 contains. An Ajaib or brokerage screen shows an ETF's *price* and nothing about
-how many shares are held, so a share count in a tool argument could only ever
-be a guess — it belongs in `holdings.json`, and the schema has no field for it.
+how many shares are held, so a share count in a snapshot call could only ever
+be a guess — it belongs in the Holdings tab, and the snapshot schema has no
+field for it. Changing it is a separate, previewed edit
+(`prepare_holding_edit` → `submit_holding_edit`), not part of the weekly write.
+
+The tab is fetched on every run, in the same GET that returns the start row, so
+an edit takes effect on the next snapshot with no redeploy. That is also why
+the ETF ticker is shape-checked in the schema rather than a fixed `Literal`:
+which tickers exist is the sheet's business now, and roster membership is
+checked at request time against the fetched tab.
 A multi-currency screen shows the balance itself, so the opposite holds: the
 file's copy is a stale transcription of something the screenshot states
 directly, and preferring the file would mean writing a number we know is older
@@ -99,8 +114,8 @@ screen is evidence of closure, not of a missing screenshot. The failure mode it
 accepts — a screen that cut off mid-list silently deleting a row — is handled
 by making it loud instead of impossible: `fx_provenance` marks every changed,
 new and dropped currency in the preview, and the human confirm step is where it
-gets caught. An empty `fx` list is the one case that falls back to
-`holdings.json` wholesale, so a forgotten screenshot cannot wipe five rows.
+gets caught. An empty `fx` list is the one case that falls back to the
+Holdings tab wholesale, so a forgotten screenshot cannot wipe five rows.
 
 **The Forex Pocket's own total is a checksum.** The BCA screen the balances
 come from scrolls, lists zero-balance currencies it merely offers, and does not
@@ -126,12 +141,12 @@ will notice a missing pocket worth millions, which is the failure that matters.
 | `tracker/assemble.py` | Snapshot → 11-column A–K rows |
 | `tracker/checks.py` | Completeness and price-sanity validation |
 | `tracker/gas.py` | Apps Script client (async httpx) |
-| `tracker/config.py` | Env vars + the roster: 23 fixed entries plus the week's currencies |
-| `holdings.json` | ETF share counts (authoritative) + FX fallback amounts and cost basis. **Edit + push to change** |
+| `tracker/holdings.py` | Shapes the Holdings tab rows into ordered ETF / FX sections |
+| `tracker/config.py` | Env vars + the fixed roster head (banks, stocks, Ajaib) |
+| Holdings tab (in the sheet) | ETF roster + share counts (authoritative), FX fallback amounts + cost basis. **Edit from chat** |
 | `portfolio_gas.js` | Apps Script source (deployed separately in Google) |
 | `SKILL.md` | Instructions for Claude |
-| `tests/` | 58 tests: assembly, validation, end-to-end over MCP |
-| `bot.py`, `render.py`, `portfolio_tracker.py` | **Retired** Telegram pipeline |
+| `tests/` | 71 tests: assembly, validation, end-to-end over MCP |
 
 ---
 
@@ -146,24 +161,30 @@ execute as Me, access Anyone. Copy the `/exec` URL.
 
 Run `testResolvePrices` in the editor first to confirm GOOGLEFINANCE resolves.
 
+Create a tab named **`Holdings`** with the header `Kind | Symbol | Qty | Avg` in
+row 1 and one row per ETF (`ETF`) and held currency (`FX`) below it. The Apps
+Script reads columns A–D by position, so keep that order. `testHoldings` writes
+and deletes a throwaway row to confirm edits work.
+
 ### 2. Vercel
 Import the **whole repo** — Vercel deploys a Git repo plus branch, there is no
 file picker. What actually ships is narrowed by two files:
 
-- `.vercelignore` keeps `screenshots/`, the retired bot and the tests out of the
-  deployment entirely.
+- `.vercelignore` keeps `screenshots/` and the tests out of the deployment
+  entirely.
 - `vercel.json` sets `outputDirectory` to an empty `public/`, so Vercel has
   nothing to serve statically. Left at the default it serves the repo root, and
   every file in it becomes fetchable from the deployment URL.
 
-`includeFiles` still pulls `tracker/**` and `holdings.json` into the function
-bundle — those are runtime dependencies, not static assets.
+`includeFiles` still pulls `tracker/**` into the function bundle — a runtime
+dependency, not a static asset. No holdings data ships with the deployment any
+more; it is read from the sheet at request time.
 
 After the first deploy, confirm nothing leaked:
 
 ```bash
-curl -so /dev/null -w '%{http_code}\n' https://<project>.vercel.app/holdings.json   # expect 404
-curl -s https://<project>.vercel.app/healthz                                        # expect ok
+curl -so /dev/null -w '%{http_code}\n' https://<project>.vercel.app/README.md   # expect 404
+curl -s https://<project>.vercel.app/healthz                                    # expect ok
 ```
 
 Then set environment variables:
@@ -192,9 +213,9 @@ misbehaves. It never echoes the secret.
 
 Added on claude.ai, it works on desktop and mobile both.
 
-**Keep `submit_snapshot` on manual approval.** It is the replacement for the old
-`/confirm` step — the tool is annotated `destructive_hint`, so clients should
-prompt by default. Do not tick "always allow" for it.
+**Keep `submit_snapshot` and `submit_holding_edit` on manual approval.** They
+replace the old `/confirm` step — both are annotated `destructive_hint`, so
+clients should prompt by default. Do not tick "always allow" for either.
 
 ---
 
@@ -223,13 +244,16 @@ prompt by default. Do not tick "always allow" for it.
   ever switch to stateful sessions, this must be rethought.
 - **Cold starts.** Apps Script can take >20s after idle. `maxDuration` is 60s in
   `vercel.json`; lower it if your plan rejects that.
-- **`holdings.json` is bundled into the deployment.** An ETF buy or sell means
-  edit + push + redeploy; Claude cannot change it from chat. FX amounts no
-  longer need a redeploy to be written correctly — the screenshot overrides
-  them — but the file still holds the FX cost basis and the no-screenshot
-  fallback, so it is worth keeping current. Nothing writes back to it: a week
-  where the screenshot disagrees leaves the file stale until edited by hand,
-  which is why the preview reports the difference every time.
+- **The Holdings tab is the single source for ETF share counts.** Nothing
+  cross-checks it: a wrong count typed in silently mis-values that ETF every
+  week. That is why edits always go through `prepare_holding_edit` first. FX
+  amounts are overridden by the screenshot, but the tab still holds the FX cost
+  basis and the no-screenshot fallback, and nothing writes the screenshot's
+  figure back to it — the preview reports the difference every week instead.
+- **The Holdings tab is read by column position** (A–D) in the Apps Script.
+  Reordering those columns breaks the read; renaming the header does not.
+- **An empty or missing Holdings tab blocks the write** rather than producing a
+  block with no ETF rows.
 - **Duplicate writes** are blocked by a date guard in `doPost` — a second block
   for a date already in column A returns 409 unless `force:true`.
 
@@ -250,21 +274,17 @@ prompt by default. Do not tick "always allow" for it.
   numbers, a deposit number, a trading ID and every balance. Treat all of that
   as public.
 
-- **`holdings.json` is still in the repo** and still lists exact ETF share
-  counts. It cannot simply be deleted: the Vercel function reads it at runtime.
-  The fix is to move its contents into a `HOLDINGS_JSON` environment variable
-  and keep only a fake `holdings.example.json` in the repo — do that migration
-  *before* purging the file from history, or the deployment breaks.
+- **`holdings.json` is deleted but still in the git history**, with exact ETF
+  share counts. The deployment no longer depends on it, so it can now be purged
+  along with the screenshots in the same `git filter-repo` pass.
 
-- **A live Apps Script `/exec` URL is hardcoded** at `portfolio_tracker.py:46`
-  and appears twice in the history. The real `SECRET_TOKEN` was never
+- **A live Apps Script `/exec` URL appears in the history** (it was hardcoded in
+  the now-deleted `portfolio_tracker.py`). The real `SECRET_TOKEN` was never
   committed, so the URL alone cannot write to the sheet — but it names a live
   endpoint. Rotating the deployment (new deployment → new `/exec` URL) makes
   the leak worthless and is worth doing regardless of the history purge.
-- **Summary images are gone** with `render.py`. `get_summary` returns markdown
-  tables instead of the formatted PNGs.
-- **No run log.** The Telegram pipeline wrote `logs/`; Vercel's filesystem is
-  ephemeral, so runs are only in Vercel's log stream.
+- **No run log.** Vercel's filesystem is ephemeral, so runs are only in
+  Vercel's log stream.
 
 ---
 
@@ -272,14 +292,10 @@ prompt by default. Do not tick "always allow" for it.
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements.txt pytest anyio
-.venv/bin/python -m pytest tests/ -q          # 58 tests, no network needed
+.venv/bin/python -m pytest tests/ -q          # 71 tests, no network needed
 
 # Inspect the server interactively
 MCP_SECRET=dev GAS_ENDPOINT=... GAS_SECRET_TOKEN=... \
   npx @modelcontextprotocol/inspector
 # then connect to http://127.0.0.1:8000/api/mcp/dev via Streamable HTTP
 ```
-
-To roll back to the Telegram bot: `pip install -r requirements-bot.txt` and
-restore the Railway worker. The Apps Script contract is unchanged, so both
-clients still work.

@@ -6,8 +6,8 @@
 # an empty `public/`, and this file is the second layer: the screenshots and the
 # retired pipeline never reach the deployment at all.
 #
-# Do NOT add tracker/, holdings.json, api/, requirements.txt or vercel.json —
-# the function needs them.
+# Do NOT add tracker/, api/, requirements.txt or vercel.json — the function
+# needs them. (Holdings now live in the sheet's Holdings tab, not a file.)
 
 # Real banking screenshots. Deleted from the repo, but kept listed here so a
 # stray local screenshots/ folder can never be deployed by accident.
@@ -16,18 +16,10 @@ screenshots/
 # Tests and local tooling
 tests/
 pytest.ini
-test_parse.py
 .venv/
 .pytest_cache/
 __pycache__/
 logs/
-
-# Retired Telegram pipeline — kept in the repo for rollback, unused at runtime
-bot.py
-render.py
-portfolio_tracker.py
-requirements-bot.txt
-Procfile
 
 # Source for the Apps Script side, deployed separately inside Google
 portfolio_gas.js

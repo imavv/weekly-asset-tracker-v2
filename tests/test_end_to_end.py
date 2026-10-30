@@ -19,14 +19,25 @@ import pytest
 os.environ.setdefault("MCP_SECRET", "test-secret")
 os.environ.setdefault("GAS_SECRET_TOKEN", "test-gas-token")
 
-from tracker.config import ETF_TICKERS  # noqa: E402
-
-from tests.test_tracker import make_observations  # noqa: E402
+from tests.test_tracker import (  # noqa: E402
+    ETF_QTY, ETF_TICKERS, STORED_FX, make_observations,
+)
 
 START_ROW = 1600
 POSTED: list[dict] = []
 # Symbols the fake sheet should fail to resolve, for the unhappy-path tests.
 UNRESOLVED: set[str] = set()
+# The fake sheet's Holdings tab, mutated by holdings-edit POSTs and reset per
+# test. Seeded from the same figures the unit-test fixture uses.
+HOLDINGS_STATE: list[dict] = []
+
+
+def _seed_holdings() -> None:
+    HOLDINGS_STATE.clear()
+    HOLDINGS_STATE.extend(
+        [{"kind": "ETF", "symbol": t, "qty": q, "avg": None} for t, q in ETF_QTY.items()]
+        + [{"kind": "FX", "symbol": c, "qty": q, "avg": None} for c, q in STORED_FX.items()]
+    )
 
 HEADERS = {
     "Content-Type": "application/json",
@@ -77,12 +88,49 @@ class FakeGas(BaseHTTPRequestHandler):
                 ]},
                 "breakdown": {"values": [["Asset", "Value"], ["Cash", "500"]]},
             })
+        elif action == "holdings":
+            self._json({"status": 200, "holdings": list(HOLDINGS_STATE)})
         else:
-            self._json({"status": 200, "start_row": START_ROW})
+            self._json({
+                "status": 200,
+                "start_row": START_ROW,
+                "holdings": list(HOLDINGS_STATE),
+            })
 
     def do_POST(self):
         raw = self.rfile.read(int(self.headers["Content-Length"]))
         payload = json.loads(raw)
+
+        if payload.get("action") == "holdings":
+            messages = []
+            for op in payload["ops"]:
+                kind, symbol = op["kind"], op["symbol"]
+                match = next(
+                    (h for h in HOLDINGS_STATE
+                     if h["kind"] == kind and h["symbol"] == symbol),
+                    None,
+                )
+                if op["op"] == "delete":
+                    if match:
+                        HOLDINGS_STATE.remove(match)
+                        messages.append(f"deleted {kind} {symbol}")
+                    else:
+                        messages.append(f"{kind} {symbol} not found")
+                elif match:
+                    match["qty"], match["avg"] = op["qty"], op.get("avg")
+                    messages.append(f"updated {kind} {symbol}")
+                else:
+                    HOLDINGS_STATE.append(
+                        {"kind": kind, "symbol": symbol, "qty": op["qty"], "avg": op.get("avg")}
+                    )
+                    messages.append(f"added {kind} {symbol}")
+            self._json({
+                "status": 200,
+                "message": "; ".join(messages),
+                "holdings": list(HOLDINGS_STATE),
+            })
+            return
+
         POSTED.append(payload)
         self._json({
             "status": 200,
@@ -113,6 +161,7 @@ def client(gas_server, monkeypatch):
     monkeypatch.setattr(gas_module, "fetch_usdidr", fake_fx)
     POSTED.clear()
     UNRESOLVED.clear()
+    _seed_holdings()
 
     transport = httpx.ASGITransport(app=app_module.app)
     return httpx.AsyncClient(transport=transport, base_url="http://test")
@@ -407,7 +456,7 @@ async def test_a_new_currency_reaches_the_sheet(client):
 
 
 @pytest.mark.anyio
-async def test_a_changed_balance_overrides_holdings_json(client):
+async def test_a_changed_balance_overrides_the_holdings_tab(client):
     obs = make_observations().model_dump()
     for entry in obs["fx"]:
         if entry["currency"] == "USD":
@@ -436,7 +485,7 @@ async def test_a_dropped_currency_is_named_in_the_preview(client):
 
 
 @pytest.mark.anyio
-async def test_no_fx_observed_falls_back_to_holdings_json(client):
+async def test_no_fx_observed_falls_back_to_the_holdings_tab(client):
     """A missing multi-currency screenshot must not wipe five rows."""
     obs = make_observations().model_dump()
     obs["fx"] = []
@@ -445,7 +494,7 @@ async def test_no_fx_observed_falls_back_to_holdings_json(client):
         text = await call_tool(client, "submit_snapshot", {"observations": obs})
 
     assert "WRITTEN" in text
-    assert "fell back to holdings.json" in text
+    assert "fell back to the Holdings tab" in text
     rows = POSTED[0]["rows"]
     assert len(rows) == 29
     assert next(r for r in rows if r[2] == "USD")[5] == 3000.0
@@ -488,3 +537,61 @@ async def test_an_unpriced_currency_is_not_reported_as_dropped(client):
     assert "Market data unresolved for: AUD" in text
     assert "DROPPED" not in text
     assert POSTED == []
+
+
+@pytest.mark.anyio
+async def test_get_holdings_shows_the_tab(client):
+    async with client:
+        text = await call_tool(client, "get_holdings", {})
+
+    assert "VOO" in text and "USD" in text
+    assert "2.5" in text   # VOO's share count, from the tab
+
+
+@pytest.mark.anyio
+async def test_prepare_holding_edit_previews_without_writing(client):
+    async with client:
+        text = await call_tool(
+            client, "prepare_holding_edit",
+            {"edits": [{"kind": "ETF", "symbol": "QQQ", "op": "set", "qty": 2.5}]},
+        )
+
+    assert "PREVIEW" in text and "QQQ" in text
+    # The tab itself is untouched by a preview.
+    assert not any(h["symbol"] == "QQQ" for h in HOLDINGS_STATE)
+
+
+@pytest.mark.anyio
+async def test_submit_holding_edit_adds_an_etf_to_the_next_snapshot(client):
+    """The migration's whole point, end to end: a ticker added from chat shows
+    up in the next weekly block with no redeploy."""
+    async with client:
+        edit = await call_tool(
+            client, "submit_holding_edit",
+            {"edits": [{"kind": "ETF", "symbol": "QQQ", "op": "set", "qty": 2.5}]},
+        )
+        assert "WRITTEN" in edit and "QQQ" in edit
+
+        text = await call_tool(
+            client, "submit_snapshot",
+            {"observations": make_observations().model_dump()},
+        )
+
+    assert "WRITTEN" in text
+    rows = POSTED[-1]["rows"]
+    qqq = next(r for r in rows if r[2] == "QQQ")
+    assert qqq[1] == "ETF"
+    assert qqq[5] == 2.5        # qty from the edit
+    assert qqq[6] == 100.0      # price resolved server-side, not supplied
+
+
+@pytest.mark.anyio
+async def test_submit_holding_edit_removes_an_etf(client):
+    async with client:
+        text = await call_tool(
+            client, "submit_holding_edit",
+            {"edits": [{"kind": "ETF", "symbol": "XLE", "op": "delete"}]},
+        )
+
+    assert "WRITTEN" in text
+    assert not any(h["symbol"] == "XLE" for h in HOLDINGS_STATE)

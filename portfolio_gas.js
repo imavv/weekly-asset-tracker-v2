@@ -14,16 +14,26 @@ const SECRET_TOKEN   = "REPLACE_WITH_YOUR_SECRET";    // any random string
 const SHEET_NAME     = "Sheet1";                       // your tracker tab name
 const SPREADSHEET_ID = "REPLACE_WITH_YOUR_SHEET_ID";  // from the Sheet URL
 const SCRATCH_SHEET  = "_price_scratch";               // hidden tab, auto-created
+const HOLDINGS_SHEET = "Holdings";                     // qty/avg source of truth
 // ────────────────────────────────────────────────────────────────
 
+// The two kinds of row the Holdings tab holds. ETF rows are the ETF roster
+// itself (which tickers exist) plus their share counts; FX rows are the
+// fallback amounts + cost basis for the screenshot-driven FX roster. A symbol
+// is interpolated nowhere dangerous, but it is still validated to ticker shape
+// so a stray "=" can never land in a cell as a formula.
+const HOLDINGS_KINDS = ["ETF", "FX"];
+const HOLDINGS_SYMBOL_RE = /^[A-Z0-9.:-]{1,24}$/;
+
 /**
- * GET handler — returns the next empty row in column A.
- *
- * Python calls this automatically at the start of each run to find
- * where to write (no more manual --start-row).
+ * GET handler.
  *
  * Request:  GET {endpoint}?token=your-secret
- * Response: { "status": 200, "start_row": 1608 }
+ * Response (default): { status, start_row, holdings:[{kind,symbol,qty,avg}] }
+ *
+ * The default response now carries the Holdings tab alongside start_row, so the
+ * MCP server resolves the roster AND the write position in a single round-trip.
+ * action=holdings returns just the table, for the read-only / preview path.
  */
 function doGet(e) {
   try {
@@ -62,6 +72,16 @@ function doGet(e) {
       return resolvePrices(e.parameter.tickers);
     }
 
+    // ── action=holdings → return just the Holdings tab ────────────────
+    if (e.parameter.action === "holdings") {
+      const out = ContentService.createTextOutput(
+        JSON.stringify({ status: 200, holdings: readHoldings(ss) })
+      );
+      out.setMimeType(ContentService.MimeType.JSON);
+      return out;
+    }
+
+    // ── default → next empty row in column A, plus the Holdings table ──
     // Find last row with data in col A, then go one past it
     const lastRow = sheet.getRange("A:A")
                          .getValues()
@@ -69,7 +89,7 @@ function doGet(e) {
     const startRow = lastRow + 1;
 
     const output = ContentService.createTextOutput(
-      JSON.stringify({ status: 200, start_row: startRow })
+      JSON.stringify({ status: 200, start_row: startRow, holdings: readHoldings(ss) })
     );
     output.setMimeType(ContentService.MimeType.JSON);
     return output;
@@ -80,16 +100,25 @@ function doGet(e) {
 }
 
 /**
- * POST handler — writes rows to the sheet.
+ * POST handler — writes rows to the sheet, OR edits the Holdings tab.
  *
- * Expected JSON body:
+ * Snapshot write (default) body:
  * {
  *   "token": "your-secret",
  *   "start_row": 1585,          // first row to write (integer)
  *   "rows": [                   // the block's rows, each an 11-element array
  *     ["2026-06-16", "Cash", "Mandiri", 12500000, "", "", "", "", "", "", "=GOOGLEFINANCE(\"CURRENCY:USDIDR\")"],
- *     ["2026-06-16", "Cash", "BCA",     8200000,  "", "", "", "", "", "", ""],
  *     ...
+ *   ]
+ * }
+ *
+ * Holdings edit body:
+ * {
+ *   "token": "your-secret",
+ *   "action": "holdings",
+ *   "ops": [
+ *     { "op": "set",    "kind": "ETF", "symbol": "QQQ", "qty": 2.5, "avg": null },
+ *     { "op": "delete", "kind": "ETF", "symbol": "XLE" }
  *   ]
  * }
  *
@@ -103,6 +132,16 @@ function doPost(e) {
     // ── 2. Auth check ──────────────────────────────────────────
     if (payload.token !== SECRET_TOKEN) {
       return respond(403, "Unauthorized");
+    }
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+
+    // ── 2a. Holdings edit dispatch ─────────────────────────────
+    // A write carrying action:"holdings" edits the Holdings tab instead of
+    // appending a snapshot block. Kept on the same endpoint so there is one
+    // shared secret, not two.
+    if (String(payload.action || "") === "holdings") {
+      return writeHoldings(ss, payload.ops);
     }
 
     // ── 3. Validate shape ──────────────────────────────────────
@@ -121,7 +160,6 @@ function doPost(e) {
     }
 
     // ── 4. Write to sheet ──────────────────────────────────────
-    const ss    = SpreadsheetApp.openById(SPREADSHEET_ID);
     const sheet = ss.getSheetByName(SHEET_NAME);
 
     if (!sheet) {
@@ -228,6 +266,173 @@ function resolvePrices(tickersParam) {
   );
   out.setMimeType(ContentService.MimeType.JSON);
   return out;
+}
+
+
+/**
+ * Read the Holdings tab into [{kind, symbol, qty, avg}], in sheet row order.
+ *
+ * Row order is meaningful: it is the order ETFs appear in each weekly block,
+ * and the order known currencies are listed in. A blank qty/avg comes back as
+ * null so the caller can tell "zero" from "not set" — avg is routinely unset.
+ *
+ * Returns [] when the tab does not exist yet, so the first deploy is safe
+ * before the tab has been created; the MCP server turns an empty roster into a
+ * loud validation error rather than writing a block with no ETFs.
+ */
+function readHoldings(ss) {
+  const sheet = ss.getSheetByName(HOLDINGS_SHEET);
+  if (!sheet) return [];
+
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];   // header only, or empty
+
+  // A..D = Kind, Symbol, Qty, Avg. Data starts at row 2.
+  const values = sheet.getRange(2, 1, lastRow - 1, 4).getValues();
+  const out = [];
+  for (let i = 0; i < values.length; i++) {
+    const kind   = String(values[i][0]).trim().toUpperCase();
+    const symbol = String(values[i][1]).trim().toUpperCase();
+    if (!symbol) continue;      // skip blank spacer rows
+
+    const qtyRaw = values[i][2];
+    const avgRaw = values[i][3];
+    out.push({
+      kind:   kind,
+      symbol: symbol,
+      qty:    (qtyRaw === "" || qtyRaw === null) ? null : Number(qtyRaw),
+      avg:    (avgRaw === "" || avgRaw === null) ? null : Number(avgRaw),
+    });
+  }
+  return out;
+}
+
+
+/**
+ * Apply a list of set/delete ops to the Holdings tab.
+ *
+ * Each op is { op:"set", kind, symbol, qty, avg } or { op:"delete", kind, symbol }.
+ * A "set" updates the matching row in place, or inserts a new one at the end of
+ * its kind's group so ETF and FX rows stay contiguous. Ops are validated hard —
+ * kind must be ETF/FX, symbol must be ticker-shaped, qty/avg must be numbers —
+ * because these values originate from a language model and land in a cell.
+ *
+ * Returns { status, message, holdings } with the tab's new contents, so the
+ * caller can show what landed.
+ */
+function writeHoldings(ss, ops) {
+  if (!Array.isArray(ops) || ops.length === 0) {
+    return respond(400, "Missing or empty 'ops' for holdings write");
+  }
+
+  // Create the tab (with header) on first write.
+  let sheet = ss.getSheetByName(HOLDINGS_SHEET);
+  if (!sheet) {
+    sheet = ss.insertSheet(HOLDINGS_SHEET);
+    sheet.getRange(1, 1, 1, 4).setValues([["Kind", "Symbol", "Qty", "Avg"]]);
+    sheet.getRange(1, 1, 1, 4).setFontWeight("bold");
+  }
+
+  const applied = [];
+  for (let i = 0; i < ops.length; i++) {
+    const op     = ops[i] || {};
+    const action = String(op.op || "").trim().toLowerCase();
+    const kind   = String(op.kind || "").trim().toUpperCase();
+    const symbol = String(op.symbol || "").trim().toUpperCase();
+
+    if (HOLDINGS_KINDS.indexOf(kind) === -1) {
+      return respond(400, `Op ${i}: kind must be one of ${HOLDINGS_KINDS.join("/")}, got "${kind}"`);
+    }
+    if (!HOLDINGS_SYMBOL_RE.test(symbol)) {
+      return respond(400, `Op ${i}: symbol "${symbol}" is not a valid ticker/currency code`);
+    }
+
+    const rowIndex = findHoldingRow(sheet, kind, symbol);   // 1-based sheet row, or 0
+
+    if (action === "delete") {
+      if (rowIndex) {
+        sheet.deleteRow(rowIndex);
+        applied.push(`deleted ${kind} ${symbol}`);
+      } else {
+        applied.push(`${kind} ${symbol} not found (no-op)`);
+      }
+      continue;
+    }
+
+    if (action === "set") {
+      const qty = holdingNumber(op.qty);
+      const avg = holdingNumber(op.avg);
+      if (qty === null) {
+        return respond(400, `Op ${i}: 'set' needs a numeric qty for ${kind} ${symbol}`);
+      }
+      if (qty < 0 || (avg !== null && avg < 0)) {
+        return respond(400, `Op ${i}: qty/avg must be >= 0 for ${kind} ${symbol}`);
+      }
+
+      const rowVals = [kind, symbol, qty, avg === null ? "" : avg];
+      if (rowIndex) {
+        sheet.getRange(rowIndex, 1, 1, 4).setValues([rowVals]);
+        applied.push(`updated ${kind} ${symbol} -> qty ${qty}` + (avg === null ? "" : `, avg ${avg}`));
+      } else {
+        const anchor = lastRowOfKind(sheet, kind);   // insert after this row
+        sheet.insertRowAfter(anchor);
+        sheet.getRange(anchor + 1, 1, 1, 4).setValues([rowVals]);
+        applied.push(`added ${kind} ${symbol} -> qty ${qty}` + (avg === null ? "" : `, avg ${avg}`));
+      }
+      continue;
+    }
+
+    return respond(400, `Op ${i}: op must be 'set' or 'delete', got "${action}"`);
+  }
+
+  SpreadsheetApp.flush();
+
+  const out = ContentService.createTextOutput(
+    JSON.stringify({ status: 200, message: applied.join("; "), holdings: readHoldings(ss) })
+  );
+  out.setMimeType(ContentService.MimeType.JSON);
+  return out;
+}
+
+
+/** Helper: 1-based sheet row of (kind, symbol) in the Holdings tab, or 0. */
+function findHoldingRow(sheet, kind, symbol) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return 0;
+  const values = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
+  for (let i = 0; i < values.length; i++) {
+    const k = String(values[i][0]).trim().toUpperCase();
+    const s = String(values[i][1]).trim().toUpperCase();
+    if (k === kind && s === symbol) return i + 2;   // back to a sheet row
+  }
+  return 0;
+}
+
+
+/**
+ * Helper: the row a new entry of `kind` should be inserted AFTER.
+ *
+ * If the kind already has rows, that is the last of them, so the new row joins
+ * its group. If it has none, it is the last row of the sheet, so a brand-new
+ * kind appends at the bottom rather than shoving above an existing group.
+ */
+function lastRowOfKind(sheet, kind) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return 1;   // only header → insert right after it
+  const col = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+  let found = 0;
+  for (let i = 0; i < col.length; i++) {
+    if (String(col[i][0]).trim().toUpperCase() === kind) found = i + 2;
+  }
+  return found || lastRow;
+}
+
+
+/** Helper: coerce an incoming qty/avg to a number, or null when blank/invalid. */
+function holdingNumber(v) {
+  if (v === "" || v === null || v === undefined) return null;
+  const n = Number(v);
+  return isNaN(n) ? null : n;
 }
 
 
@@ -339,6 +544,19 @@ function testResolvePrices() {
     }
   };
   Logger.log(doGet(fakeEvent).getContent());
+}
+
+/**
+ * Manual test for the Holdings tab — run in the Apps Script editor to confirm
+ * reads and edits work before wiring the MCP server up to them.
+ */
+function testHoldings() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  Logger.log("read: " + JSON.stringify(readHoldings(ss)));
+  Logger.log("write: " + writeHoldings(ss, [
+    { op: "set",    kind: "ETF", symbol: "TEST", qty: 1.23, avg: null },
+    { op: "delete", kind: "ETF", symbol: "TEST" }
+  ]).getContent());
 }
 
 /**

@@ -20,12 +20,11 @@ arithmetic.
 
 Foreign-currency balances are the one quantity read off a screenshot rather
 than stored: the multi-currency screen decides which currencies get a row and
-how much each holds, and `holdings.json` is only the fallback.
+how much each holds, and the sheet's **Holdings tab** is only the fallback.
+
+ETF share counts and the ETF roster live in that Holdings tab too, fetched live
+on every run and editable from chat (`prepare_holding_edit` /
+`submit_holding_edit`), so adding or removing an ETF needs no redeploy.
 
 See [`CONTEXT.md`](CONTEXT.md) for architecture, deployment and the security
 model.
-
----
-
-Previously a Telegram bot calling the Claude API directly (`bot.py`,
-`portfolio_tracker.py`, `render.py`) — retired, kept for reference and rollback.
