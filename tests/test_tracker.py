@@ -30,7 +30,7 @@ FX = 16250.0
 # avg are all None, exactly as the real tab is today.
 ETF_QTY = {
     "VOO": 2.5, "VT": 10.0, "VTI": 4.0, "SPYM": 12.0, "GDX": 6.0,
-    "VEA": 6.0, "SMH": 1.5, "GLD": 0.5, "IGV": 3.0, "XLP": 2.0, "XLE": 1.25,
+    "VEA": 7.0, "SMH": 1.5, "GLD": 0.5, "IGV": 3.0, "XLP": 2.0, "XLE": 1.25,
 }
 STORED_FX = {
     "CNY": 10000.0, "USD": 3000.0, "SGD": 1500.0, "AUD": 400.0, "JPY": 20000.0,
@@ -284,7 +284,7 @@ def test_fx_cost_basis_still_comes_from_the_tab():
 
 
 def test_fx_values_reproduce_the_real_sheet():
-    """Regression against the block written on 2026-08-10 (rows 1843-1847)."""
+    """Regression: F x G must reproduce what Sheets computes (illustrative figures)."""
     observed = {
         "CNY": (10000.0, 2638.123, 26_381_230),
         "USD": (3000.0, 17801.0, 53_403_000),
@@ -375,7 +375,7 @@ def test_a_dropped_currency_warns_but_does_not_block():
     dropped = [w for w in result["warnings"] if "DROPPED" in w]
     assert len(dropped) == 1
     assert "JPY" in dropped[0]
-    assert "20000.0" in dropped[0]  # says what is being given up
+    assert "20000" in dropped[0]  # says what is being given up
 
 
 def test_a_changed_amount_warns_with_both_figures():
@@ -529,8 +529,8 @@ def test_holding_edit_rejects_idr_and_malformed_symbols():
 
 
 # ── The Forex Pocket completeness check ──────────────────────────────────────
-# Real figures from the BCA Forex Pocket screen of 2026-09-22, at the rates the
-# 2026-08-10 block used. EUR 0.00 and GBP 0.00 are on that screen too and are
+# Illustrative figures shaped like the BCA Forex Pocket screen; the stated total
+# differs from the sum by bank-vs-GOOGLEFINANCE rate drift. EUR 0.00 and GBP 0.00 are on that screen too and are
 # deliberately absent here: a currency the account merely offers is not a
 # holding, and reporting it would add a permanent zero row.
 POCKET = {

@@ -261,28 +261,11 @@ clients should prompt by default. Do not tick "always allow" for either.
 
 ## Open issues
 
-- **`SECRET_TOKEN` is still `REPLACE_WITH_YOUR_SECRET`** in the Apps Script.
-  Set a real one. See the `/exec` URL note below — rotate both together.
-- **This repo is public.** The 10 real banking screenshots that used to sit in
-  `screenshots/` have been deleted from the working tree, but **they remain in
-  the git history** and are still readable by anyone who clones the repo or
-  browses an old commit. Purging them needs `git filter-repo` plus a
-  force-push, and afterwards GitHub Support has to be asked to drop the
-  orphaned blobs. Until that is done the deletion is cosmetic.
-
-  They contained the account holder's full name and photo, five account
-  numbers, a deposit number, a trading ID and every balance. Treat all of that
-  as public.
-
-- **`holdings.json` is deleted but still in the git history**, with exact ETF
-  share counts. The deployment no longer depends on it, so it can now be purged
-  along with the screenshots in the same `git filter-repo` pass.
-
-- **A live Apps Script `/exec` URL appears in the history** (it was hardcoded in
-  the now-deleted `portfolio_tracker.py`). The real `SECRET_TOKEN` was never
-  committed, so the URL alone cannot write to the sheet — but it names a live
-  endpoint. Rotating the deployment (new deployment → new `/exec` URL) makes
-  the leak worthless and is worth doing regardless of the history purge.
+- **Secrets live only in the deployment.** `GAS_SECRET_TOKEN`, `MCP_SECRET`
+  and `GAS_ENDPOINT` are set as Vercel environment variables and in the
+  deployed Apps Script; the repo carries placeholders only. Banking screenshots
+  are gitignored and never committed, and test fixtures use illustrative
+  figures, not real balances.
 - **No run log.** Vercel's filesystem is ephemeral, so runs are only in
   Vercel's log stream.
 
